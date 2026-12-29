@@ -1,5 +1,6 @@
 #include "cc1101.h"
 
+#include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
@@ -10,11 +11,7 @@
 #define PIN_MOSI GPIO_NUM_11
 #define PIN_MISO GPIO_NUM_13
 
-/* SPI is clocked in software because MISO on the prototype wiring needs about
- * 50 us to rise, slower than the SPI peripheral can go. Only reads need the
- * slow clock: MOSI and SCK are fast. */
-#define READ_HALF_CLOCK_US  100
-#define WRITE_HALF_CLOCK_US 1
+#define SPI_CLOCK_HZ (1 * 1000 * 1000)
 
 #define SO_READY_TIMEOUT_US 5000
 
@@ -46,6 +43,8 @@
 
 static const char *TAG = "cc1101";
 
+static spi_device_handle_t spi;
+
 /* With CSn low, SO low means the crystal is running and SPI is usable. */
 static esp_err_t wait_so_low(void)
 {
@@ -68,54 +67,41 @@ static esp_err_t select_radio(cc1101_t *r)
     return err;
 }
 
-static uint8_t clock_byte(uint8_t out, uint32_t half_us)
+/* Sends one or two bytes. in, if set, receives the byte clocked in with the second. */
+static esp_err_t transfer(cc1101_t *r, uint8_t header, uint8_t value, int len, uint8_t *in)
 {
-    uint8_t in = 0;
-    for (int bit = 7; bit >= 0; bit--) {
-        gpio_set_level(PIN_MOSI, (out >> bit) & 1);
-        esp_rom_delay_us(half_us);
-        gpio_set_level(PIN_SCK, 1);
-        in = in << 1 | gpio_get_level(PIN_MISO);
-        esp_rom_delay_us(half_us);
-        gpio_set_level(PIN_SCK, 0);
+    spi_transaction_t t = {
+        .flags = SPI_TRANS_USE_TXDATA | SPI_TRANS_USE_RXDATA,
+        .length = 8 * len,
+        .tx_data = {header, value},
+    };
+    ESP_RETURN_ON_ERROR(select_radio(r), TAG, "%s not ready", r->id);
+    esp_err_t err = spi_device_polling_transmit(spi, &t);
+    gpio_set_level(r->cs, 1);
+    if (err == ESP_OK && in) {
+        *in = t.rx_data[1];
     }
-    return in;
+    return err;
 }
 
 static esp_err_t strobe(cc1101_t *r, uint8_t command)
 {
-    ESP_RETURN_ON_ERROR(select_radio(r), TAG, "%s not ready", r->id);
-    clock_byte(command, WRITE_HALF_CLOCK_US);
-    gpio_set_level(r->cs, 1);
-    return ESP_OK;
-}
-
-static esp_err_t transfer(cc1101_t *r, uint8_t header, uint8_t value, uint8_t *in)
-{
-    ESP_RETURN_ON_ERROR(select_radio(r), TAG, "%s not ready", r->id);
-    clock_byte(header, WRITE_HALF_CLOCK_US);
-    if (in) {
-        *in = clock_byte(value, READ_HALF_CLOCK_US);
-    } else {
-        clock_byte(value, WRITE_HALF_CLOCK_US);
-    }
-    gpio_set_level(r->cs, 1);
-    return ESP_OK;
+    return transfer(r, command, 0, 1, NULL);
 }
 
 static esp_err_t write_reg(cc1101_t *r, uint8_t reg, uint8_t value)
 {
-    return transfer(r, reg, value, NULL);
+    return transfer(r, reg, value, 2, NULL);
 }
 
 static esp_err_t read_reg(cc1101_t *r, uint8_t reg, uint8_t *value)
 {
-    return transfer(r, reg | READ_SINGLE, 0, value);
+    return transfer(r, reg | READ_SINGLE, 0, 2, value);
 }
 
 static esp_err_t read_status(cc1101_t *r, uint8_t reg, uint8_t *value)
 {
-    return transfer(r, reg | READ_STATUS, 0, value);
+    return transfer(r, reg | READ_STATUS, 0, 2, value);
 }
 
 /* Manual power-on reset sequence, datasheet section 19.1.2. */
@@ -180,20 +166,25 @@ esp_err_t cc1101_bus_init(cc1101_t *radios, int count)
         ESP_RETURN_ON_ERROR(gpio_config(&gdo), TAG, "gdo gpio");
     }
 
-    gpio_set_level(PIN_SCK, 0);
-    gpio_config_t out = {
-        .pin_bit_mask = (1ULL << PIN_SCK) | (1ULL << PIN_MOSI),
-        .mode = GPIO_MODE_OUTPUT,
+    const spi_bus_config_t bus = {
+        .sclk_io_num = PIN_SCK,
+        .mosi_io_num = PIN_MOSI,
+        .miso_io_num = PIN_MISO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&out), TAG, "sck/mosi gpio");
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED), TAG, "spi bus");
+    /* Chip select is driven by hand: SO must go low before the first clock. */
+    const spi_device_interface_config_t dev = {
+        .clock_speed_hz = SPI_CLOCK_HZ,
+        .mode = 0,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(SPI2_HOST, &dev, &spi), TAG, "spi device");
     /* The pull-up keeps SO high when no radio drives it, so a missing radio
      * times out. */
-    gpio_config_t miso = {
-        .pin_bit_mask = 1ULL << PIN_MISO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-    };
-    return gpio_config(&miso);
+    return gpio_set_pull_mode(PIN_MISO, GPIO_PULLUP_ONLY);
 }
 
 esp_err_t cc1101_probe(cc1101_t *r, cc1101_probe_t *out)
@@ -213,7 +204,7 @@ esp_err_t cc1101_probe(cc1101_t *r, cc1101_probe_t *out)
 esp_err_t cc1101_start_ook_rx(cc1101_t *r, uint32_t freq_hz)
 {
     uint32_t freq = ((uint64_t)freq_hz << 16) / XTAL_HZ;
-    /* Raw OOK receive, 325 kHz bandwidth, 10 kbps data filter. The AGC, front
+    /* Raw OOK receive, 203 kHz bandwidth, 5 kbps data filter. The AGC, front
      * end and test values are TI's recommendations for OOK at this bandwidth. */
     const uint8_t regs[][2] = {
         {REG_IOCFG2, 0x0E},                 /* GDO2: carrier sense */
@@ -224,7 +215,7 @@ esp_err_t cc1101_start_ook_rx(cc1101_t *r, uint32_t freq_hz)
         {REG_FREQ2, freq >> 16},
         {REG_FREQ1, freq >> 8},
         {REG_FREQ0, freq},
-        {0x10, 0x58},                       /* MDMCFG4: bandwidth, rate exponent */
+        {0x10, 0x87},                       /* MDMCFG4: bandwidth, rate exponent */
         {0x11, 0x93},                       /* MDMCFG3: rate mantissa */
         {0x12, 0x30},                       /* MDMCFG2: ASK/OOK, no sync word */
         {0x18, 0x18},                       /* MCSM0: calibrate on entering RX */

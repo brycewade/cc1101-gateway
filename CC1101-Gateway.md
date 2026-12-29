@@ -36,6 +36,8 @@ The following **provisional** top view assumes pin 1 at upper left, TXD at upper
 
 **Do not wire power by the ESP-01 labels.** Under this assumption the pad marked GND would carry 3.3 V and VCC would carry MISO. Use 3.3 V logic and supply only.
 
+**Remove any capacitor from the adapters.** Some ESP01Breakout V1.0 boards have one fitted between their VCC and GND pins, next to the VCC pin. In this wiring it sits between MISO and 3.3 V and slows MISO so much that SPI fails above about 10 kHz. Adapters that otherwise look the same may differ, so check each one.
+
 Recommended hardware checks, not confirmed installed components:
 
 - Fit one 10 kΩ pull-up from each CSn to 3.3 V unless already present. No external pulls required on SCK or MOSI. A single shared 47 kΩ MISO pull-up is optional.
