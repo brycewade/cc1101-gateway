@@ -1,0 +1,16 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+
+# Device identities and keys never belong in the repo
+rf-gateway-*/
+certs.h
+*.key
+*.crt
+*.csr
+*.pem
+*.p12
+
+# Real captures: neighbors' device IDs and a garage remote's rolling code
+sdr.json
