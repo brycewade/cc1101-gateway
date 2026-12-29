@@ -1,6 +1,8 @@
 /* Host tests: cc -Wall -Wextra test/test_packet.c -o build/test_packet && build/test_packet
  * Weather and BMW frames are rtl_433's documented examples. Ford frames are built from
- * decoded rtl_433 readings with a made-up sensor ID. */
+ * decoded rtl_433 readings with a made-up sensor ID. Water meter frames have
+ * made-up IDs and checksums from a separate encoder, which was checked against
+ * real meters. */
 #include <stdlib.h>
 
 #include "../main/packet.c"
@@ -72,6 +74,24 @@ static bool bmw_all(const char *hex, const char *id, const char *fields)
     }
     printf("     %d of %d sync positions: %s %s\n", good, total, id, fields);
     return total >= 4 && good == total;
+}
+
+static void from_hex(uint8_t *out, const char *hex)
+{
+    for (int i = 0; hex[2 * i]; i++) {
+        char byte[3] = {hex[2 * i], hex[2 * i + 1]};
+        out[i] = strtol(byte, NULL, 16);
+    }
+}
+
+static bool meter(const char *hex, const char *id, const char *fields)
+{
+    uint8_t raw[R900_LEN];
+    event_t e = {0};
+    from_hex(raw, hex);
+    bool ok = r900_decode(raw, &e);
+    printf("     %s %s\n", e.id, e.fields);
+    return ok && !strcmp(e.id, id) && !strcmp(e.fields, fields);
 }
 
 int main(void)
@@ -148,5 +168,38 @@ int main(void)
         w1[i / 8] ^= 1 << i % 8;
     }
     check("wh65, any flipped bit rejected", accepted == 0);
+
+    static const char leaking[] = "69655939c6369333653c353a33933a6a3365c965a36c55";
+    check("r900", meter(leaking, "1500000001",
+                        "{\"consumption\":123456,\"leak\":3,\"leak_now\":1,\"no_use\":2,\"backflow\":1}"));
+    check("r900, consumption over 24 bits",
+          meter("69655939c6369333cc3c333333333ca935336c33a565c6", "1500000002",
+                "{\"consumption\":16777716,\"leak\":0,\"leak_now\":0,\"no_use\":0,\"backflow\":0}"));
+    check("r900, decimal digits",
+          meter("69655a65a53aaa33a935333356395a3335953633a56a56", "1400000003", "{\"consumption\":105500}"));
+    /* Swapping a whole digit keeps the chips valid, so only the checksum can object. */
+    static const uint8_t digits[] = {3, 5, 6, 12, 10, 9};
+    uint8_t m[R900_LEN];
+    from_hex(m, leaking);
+    accepted = 0;
+    for (int i = 4; i < R900_LEN * 2; i++) {
+        uint8_t was = m[i / 2];
+        int shift = i % 2 ? 0 : 4;
+        for (int d = 0; d < 6; d++) {
+            m[i / 2] = (was & ~(0x0F << shift)) | digits[d] << shift;
+            accepted += m[i / 2] != was && r900_decode(m, &e);
+        }
+        m[i / 2] = was;
+    }
+    check("r900, any changed digit rejected", accepted == 0);
+    accepted = 0;
+    for (int i = 0; i < 20000000; i++) {
+        for (int k = 2; k < R900_LEN; k++) {
+            m[k] = digits[(rand() >> 8) % 6] << 4 | digits[(rand() >> 8) % 6];
+        }
+        accepted += r900_decode(m, &e);
+    }
+    /* 25 bits of checking, and few random digit pairs are all valid: 0.05 expected. */
+    check("20M random digit strings give no r900", accepted <= 1);
     return failures != 0;
 }

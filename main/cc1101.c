@@ -303,24 +303,26 @@ esp_err_t cc1101_start_ook_rx(cc1101_t *r, uint32_t freq_hz)
     return enter_rx(r);
 }
 
-esp_err_t cc1101_start_fsk_rx(cc1101_t *r, uint32_t freq_hz, const cc1101_fsk_t *fsk)
+esp_err_t cc1101_start_packet_rx(cc1101_t *r, uint32_t freq_hz, const cc1101_format_t *format)
 {
+    bool ook = format->deviation == 0;
     const uint8_t regs[][2] = {
         {REG_IOCFG2, 0x01},                 /* GDO2: a packet is waiting */
         {0x03, 0x47},                       /* FIFOTHR: ADC retention, BW <= 325 kHz */
-        {REG_SYNC1, fsk->sync >> 8}, {REG_SYNC0, fsk->sync & 0xFF},
-        {0x06, fsk->length},                /* PKTLEN */
+        {REG_SYNC1, format->sync >> 8}, {REG_SYNC0, format->sync & 0xFF},
+        {0x06, format->length},             /* PKTLEN */
         {0x07, 0x04},                       /* PKTCTRL1: append signal strength */
         {0x08, 0x00},                       /* PKTCTRL0: fixed length, no CRC */
         {0x0B, 0x08},                       /* FSCTRL1: IF frequency */
-        {0x10, 0x59},                       /* MDMCFG4: 325 kHz, rate exponent */
-        {0x11, fsk->rate_mantissa},         /* MDMCFG3 */
-        {0x12, 0x02},                       /* MDMCFG2: 2-FSK, all 16 sync bits */
-        {0x15, fsk->deviation},             /* DEVIATN */
+        {0x10, 0x50 | format->rate_exponent}, /* MDMCFG4: 325 kHz */
+        {0x11, format->rate_mantissa},      /* MDMCFG3 */
+        {0x12, ook ? 0x32 : 0x02},          /* MDMCFG2: modulation, all 16 sync bits */
+        {0x15, format->deviation},          /* DEVIATN */
         {0x17, 0x3C},                       /* MCSM1: stay in RX after a packet */
         {0x18, 0x18},                       /* MCSM0: calibrate on entering RX */
-        {0x19, 0x16}, {0x1A, 0x6C},         /* FOCCFG, BSCFG */
-        {0x1B, 0x43}, {0x1C, 0x40}, {0x1D, 0x91}, /* AGCCTRL2..0 */
+        {0x19, ook ? 0x14 : 0x16},          /* FOCCFG: no frequency correction for OOK */
+        {0x1A, 0x6C},                       /* BSCFG */
+        {0x1B, ook ? 0x07 : 0x43}, {0x1C, ook ? 0x00 : 0x40}, {0x1D, 0x91}, /* AGCCTRL2..0 */
         {0x21, 0xB6},                       /* FREND1 */
         {0x23, 0xE9}, {0x25, 0x00}, {0x26, 0x1F}, /* FSCAL3, 1, 0 */
         {0x2C, 0x81}, {0x2D, 0x35},         /* TEST2, 1 */

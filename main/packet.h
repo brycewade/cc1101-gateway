@@ -26,3 +26,8 @@ bool bmw_tpms_decode(const uint8_t *raw, event_t *out);
 #define WH65_SYNC 0x2DD4
 #define WH65_LEN  17
 bool wh65_decode(const uint8_t *raw, event_t *out);
+
+/* Neptune R900 water meters. */
+#define R900_SYNC 0xA966
+#define R900_LEN  23
+bool r900_decode(const uint8_t *raw, event_t *out);

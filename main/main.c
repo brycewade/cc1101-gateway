@@ -29,15 +29,17 @@ static cc1101_t radios[] = {
 };
 #define RADIO_COUNT ((int)(sizeof(radios) / sizeof(radios[0])))
 
-enum { RF1, RF2, RF3, RF4 }; /* BMW tires, Ford tires, weather stations, sweep */
+enum { RF1, RF2, RF3, RF4 }; /* BMW tires, Ford tires, water meters, sweep */
 
 /* RF4's is only where it starts. */
 static const uint32_t freq_hz[RADIO_COUNT] = {433920000, 315000000, 915000000, 433920000};
 
-/* Bit rates 19.2, 19.2 and 17.2 kbps, deviations 57, 76 and 57 kHz. */
-static const cc1101_fsk_t bmw = {0x84, 0x51, BMW_SYNC, BMW_LEN};
-static const cc1101_fsk_t ford = {0x84, 0x54, FORD_SYNC, FORD_LEN};
-static const cc1101_fsk_t wh65 = {0x5C, 0x51, WH65_SYNC, WH65_LEN};
+/* Bit rates 19.2, 19.2 and 32.7 kbps. Deviations 57 and 76 kHz, then OOK. */
+static const cc1101_format_t bmw = {9, 0x84, 0x51, BMW_SYNC, BMW_LEN};
+static const cc1101_format_t ford = {9, 0x84, 0x54, FORD_SYNC, FORD_LEN};
+/* The meters hop between about 50 channels. RF3 stays put and hears each one
+ * when it comes past. */
+static const cc1101_format_t r900 = {10, 0x4A, 0, R900_SYNC, R900_LEN};
 
 static uint32_t packets[RADIO_COUNT]; /* includes noise that looked like a sync word */
 static bool working[RADIO_COUNT];
@@ -45,8 +47,8 @@ static SemaphoreHandle_t publish_lock;
 
 /* How long RF4 stops sweeping after each radio hears something, because
  * retuning makes noise. A car's tires transmit within seconds of each other.
- * Weather stations report every 16 s, so a long pause for those would leave
- * RF4 no time to sweep. */
+ * There are many water meters, so a long pause for those would leave RF4 no
+ * time to sweep. */
 static const int64_t quiet_us[RADIO_COUNT] = {
     [RF1] = 30 * 1000 * 1000, [RF2] = 30 * 1000 * 1000, [RF3] = 2 * 1000 * 1000};
 static _Atomic int64_t quiet_until[RADIO_COUNT];
@@ -165,12 +167,12 @@ static void on_activity(const activity_t *a)
     xSemaphoreGive(publish_lock);
 }
 
-static void check_packets(int radio, const cc1101_fsk_t *fsk, bool (*decode)(const uint8_t *, event_t *))
+static void check_packets(int radio, const cc1101_format_t *format, bool (*decode)(const uint8_t *, event_t *))
 {
     uint8_t data[CC1101_MAX_PACKET];
     bool got;
     int dbm;
-    if (!working[radio] || cc1101_read_packet(&radios[radio], data, fsk->length, &got, &dbm) != ESP_OK ||
+    if (!working[radio] || cc1101_read_packet(&radios[radio], data, format->length, &got, &dbm) != ESP_OK ||
         !got) {
         return;
     }
@@ -189,9 +191,9 @@ static bool start_radio(int i)
         err = ESP_ERR_INVALID_RESPONSE;
     }
     if (err == ESP_OK) {
-        err = i == RF1   ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &bmw)
-              : i == RF2 ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &ford)
-              : i == RF3 ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &wh65)
+        err = i == RF1   ? cc1101_start_packet_rx(&radios[i], freq_hz[i], &bmw)
+              : i == RF2 ? cc1101_start_packet_rx(&radios[i], freq_hz[i], &ford)
+              : i == RF3 ? cc1101_start_packet_rx(&radios[i], freq_hz[i], &r900)
                          : cc1101_start_ook_rx(&radios[i], freq_hz[i]);
     }
     if (err != ESP_OK) {
@@ -253,7 +255,7 @@ static void radio_task(void *arg)
         }
         check_packets(RF1, &bmw, bmw_tpms_decode);
         check_packets(RF2, &ford, ford_tpms_decode);
-        check_packets(RF3, &wh65, wh65_decode);
+        check_packets(RF3, &r900, r900_decode);
         if (now >= next_stats) {
             log_stats();
             next_stats += 10 * 1000 * 1000;

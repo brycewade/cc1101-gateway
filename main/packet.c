@@ -1,6 +1,7 @@
 /* Message formats are from rtl_433 (GPL-2.0-or-later): tpms_ford.c by
- * Christian W. Zuckschwerdt, tpms_bmw_g3.c by Bruno OCTAU and fineoffset.c by
- * its contributors. */
+ * Christian W. Zuckschwerdt, tpms_bmw_g3.c by Bruno OCTAU, neptune_r900.c by
+ * Jeffrey S. Ruby and fineoffset.c by its contributors. The R900's checksum is
+ * from rtlamr. */
 #include "packet.h"
 
 #include <stdio.h>
@@ -155,5 +156,73 @@ bool wh65_decode(const uint8_t *b, event_t *out)
         n += snprintf(f + n, size - n, ",\"wind_gust_m_s\":%.1f", b[7] * 0.51);
     }
     snprintf(f + n, size - n, "}");
+    return true;
+}
+
+/* Multiplies in GF(32) with polynomial 0x25. */
+static uint8_t gf_mul(uint8_t a, uint8_t b)
+{
+    uint8_t product = 0;
+    for (; b; b >>= 1) {
+        product ^= b & 1 ? a : 0;
+        a = a & 0x10 ? a << 1 ^ 0x25 : a << 1;
+    }
+    return product;
+}
+
+/* Reed-Solomon: 16 data symbols, 10 zeros that are not sent, 5 check symbols. */
+static bool r900_check(const uint8_t *symbols)
+{
+    static const uint8_t roots[] = {9, 18, 1, 2, 4}; /* powers 29 to 33 of 2 */
+    for (int i = 0; i < 5; i++) {
+        uint8_t sum = 0;
+        for (int k = 0; k < 31; k++) {
+            uint8_t symbol = k < 16 ? symbols[k] : k < 26 ? 0 : symbols[k - 10];
+            sum = gf_mul(sum, roots[i]) ^ symbol;
+        }
+        if (sum) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool r900_decode(const uint8_t *raw, event_t *out)
+{
+    if (raw[0] != 0x69 || raw[1] != 0x65) { /* the rest of the start marker */
+        return false;
+    }
+    /* Four chips, always two of them on, make a base-6 digit. Two digits make
+     * a 5-bit symbol. */
+    static const int8_t digit[16] = {-1, -1, -1, 0, -1, 1, 2, -1, -1, 5, 4, -1, 3, -1, -1, -1};
+    uint8_t symbols[21], b[10] = {0};
+    for (int i = 0; i < 21; i++) {
+        int high = digit[raw[i + 2] >> 4], low = digit[raw[i + 2] & 0x0F];
+        if (high < 0 || low < 0 || high * 6 + low > 31) {
+            return false;
+        }
+        symbols[i] = high * 6 + low;
+    }
+    if (!r900_check(symbols)) {
+        return false;
+    }
+    for (int i = 0; i < 80; i++) {
+        b[i / 8] |= (symbols[i / 5] >> (4 - i % 5) & 1) << (7 - i % 8);
+    }
+
+    out->protocol = "neptune_r900";
+    /* Decimal, as printed on the meter and reported by rtl_433. */
+    snprintf(out->id, sizeof(out->id), "%lu",
+             (unsigned long)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+    int leak = b[9] >> 2 & 7;
+    if (leak == 7) {
+        /* Seen only on meters that send decimal digits, with every leak bit set. */
+        snprintf(out->fields, sizeof(out->fields), "{\"consumption\":%x%02x%02x}", b[6], b[7], b[8]);
+    } else {
+        /* no_use and leak are ranges of days, from 0 for none to 6 for 35 or more. */
+        snprintf(out->fields, sizeof(out->fields),
+                 "{\"consumption\":%d,\"leak\":%d,\"leak_now\":%d,\"no_use\":%d,\"backflow\":%d}",
+                 (b[9] >> 5) << 24 | b[6] << 16 | b[7] << 8 | b[8], leak, b[9] & 3, b[5] >> 2 & 7, b[5] & 3);
+    }
     return true;
 }
