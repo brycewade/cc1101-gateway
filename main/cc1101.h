@@ -11,6 +11,7 @@ typedef struct {
     gpio_num_t cs;
     gpio_num_t gdo0;
     gpio_num_t gdo2;
+    uint8_t test0; /* last value written; starts at 0 */
 } cc1101_t;
 
 typedef struct {
@@ -33,5 +34,25 @@ esp_err_t cc1101_probe(cc1101_t *radio, cc1101_probe_t *out);
 /* Configures a probed radio for raw OOK reception. Demodulated data appears on
  * GDO0. Every register is read back and checked. */
 esp_err_t cc1101_start_ook_rx(cc1101_t *radio, uint32_t freq_hz);
+
+typedef struct {
+    uint8_t rate_mantissa; /* MDMCFG3, with a rate exponent of 9 */
+    uint8_t deviation;     /* DEVIATN */
+    uint16_t sync;
+    uint8_t length; /* bytes after the sync word, at most CC1101_MAX_PACKET */
+} cc1101_fsk_t;
+
+#define CC1101_MAX_PACKET 30
+
+/* Configures a probed radio to receive fixed-length 2-FSK packets into its
+ * FIFO, with 325 kHz bandwidth. GDO2 goes high when one is waiting. */
+esp_err_t cc1101_start_fsk_rx(cc1101_t *radio, uint32_t freq_hz, const cc1101_fsk_t *fsk);
+
+/* Fetches one packet if a whole one has arrived. Uses no SPI until then. */
+esp_err_t cc1101_read_packet(cc1101_t *radio, uint8_t *data, uint8_t length, bool *got, int *dbm);
+
+/* Moves a receiving radio to another frequency and waits until its signal
+ * strength reading is usable, about 1.5 ms in all. */
+esp_err_t cc1101_tune(cc1101_t *radio, uint32_t freq_hz);
 
 esp_err_t cc1101_read_rssi(cc1101_t *radio, int *dbm);

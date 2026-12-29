@@ -94,7 +94,7 @@ esp_err_t capture_start(const gpio_num_t *data_pins, int count, capture_cb_t cb)
         channels[i].pin = data_pins[i];
     }
     starter = xTaskGetCurrentTaskHandle();
-    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(capture_task, "capture", 4096, NULL, 6, NULL, 1),
+    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(capture_task, "capture", 6144, NULL, 6, NULL, 1),
                         ESP_ERR_NO_MEM, TAG, "task");
     ulTaskNotifyTake(true, portMAX_DELAY);
     return ESP_OK;
