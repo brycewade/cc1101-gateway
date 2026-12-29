@@ -18,6 +18,11 @@ typedef struct {
 #define FORD_LEN  26
 bool ford_tpms_decode(const uint8_t *raw, event_t *out);
 
+/* BMW Gen2 and Gen3. Syncs on the preamble like the Ford. */
+#define BMW_SYNC 0xCCCC
+#define BMW_LEN  28
+bool bmw_tpms_decode(const uint8_t *raw, event_t *out);
+
 #define WH65_SYNC 0x2DD4
 #define WH65_LEN  17
 bool wh65_decode(const uint8_t *raw, event_t *out);

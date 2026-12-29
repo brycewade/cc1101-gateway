@@ -1,5 +1,6 @@
 /* Message formats are from rtl_433 (GPL-2.0-or-later): tpms_ford.c by
- * Christian W. Zuckschwerdt and fineoffset.c by its contributors. */
+ * Christian W. Zuckschwerdt, tpms_bmw_g3.c by Bruno OCTAU and fineoffset.c by
+ * its contributors. */
 #include "packet.h"
 
 #include <stdio.h>
@@ -59,6 +60,58 @@ bool ford_tpms_decode(const uint8_t *raw, event_t *out)
         if (n == 64 && ford_fields(msg, out)) {
             return true;
         }
+    }
+    return false;
+}
+
+static uint16_t crc16(const uint8_t *b, int len)
+{
+    uint16_t crc = 0;
+    for (int i = 0; i < len; i++) {
+        crc ^= b[i] << 8;
+        for (int k = 0; k < 8; k++) {
+            crc = crc & 0x8000 ? crc << 1 ^ 0x1021 : crc << 1;
+        }
+    }
+    return crc;
+}
+
+bool bmw_tpms_decode(const uint8_t *raw, event_t *out)
+{
+    /* As for the Ford, the sync word may be part of the start marker. */
+    uint8_t b[BMW_LEN + 2] = {BMW_SYNC >> 8, BMW_SYNC & 0xFF};
+    memcpy(b + 2, raw, BMW_LEN);
+    const int chips = sizeof(b) * 8;
+
+    unsigned window = 0;
+    for (int i = 0; i < chips; i++) {
+        window = (window << 1 | bit_at(b, i)) & 0xFFFF;
+        if (i < 15 || (window != 0xCCCD && window != 0x3332)) {
+            continue;
+        }
+        /* Differential Manchester: the level always changes between bits, and
+         * changes mid-bit for a 0. Works either way round. */
+        uint8_t msg[11] = {0};
+        int n = 0, last = bit_at(b, i);
+        for (int at = i + 1; n < 88 && at + 1 < chips; n++, at += 2) {
+            int first = bit_at(b, at), second = bit_at(b, at + 1);
+            if (first == last) {
+                break;
+            }
+            msg[n / 8] |= (first == second) << (7 - n % 8);
+            last = second;
+        }
+        /* Gen3 has one more byte of flags than Gen2. */
+        if ((n < 88 || crc16(msg, 11)) && (n < 80 || crc16(msg, 10))) {
+            continue;
+        }
+        out->protocol = "bmw_tpms";
+        /* Decimal, as printed on the sensor and reported by rtl_433. */
+        snprintf(out->id, sizeof(out->id), "%lu",
+                 (unsigned long)msg[0] << 24 | msg[1] << 16 | msg[2] << 8 | msg[3]);
+        snprintf(out->fields, sizeof(out->fields), "{\"pressure_psi\":%.1f,\"temperature_c\":%d}",
+                 (msg[4] - 43) * 2.5 / 6.894757, msg[5] - 40);
+        return true;
     }
     return false;
 }

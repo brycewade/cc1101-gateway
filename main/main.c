@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -28,18 +29,27 @@ static cc1101_t radios[] = {
 };
 #define RADIO_COUNT ((int)(sizeof(radios) / sizeof(radios[0])))
 
-enum { RF1, RF2, RF3, RF4 }; /* thermometers, tire sensors, weather stations, sweep */
+enum { RF1, RF2, RF3, RF4 }; /* BMW tires, Ford tires, weather stations, sweep */
 
 /* RF4's is only where it starts. */
 static const uint32_t freq_hz[RADIO_COUNT] = {433920000, 315000000, 915000000, 433920000};
 
-/* Bit rates 19.2 and 17.2 kbps, deviations 76 and 57 kHz. */
+/* Bit rates 19.2, 19.2 and 17.2 kbps, deviations 57, 76 and 57 kHz. */
+static const cc1101_fsk_t bmw = {0x84, 0x51, BMW_SYNC, BMW_LEN};
 static const cc1101_fsk_t ford = {0x84, 0x54, FORD_SYNC, FORD_LEN};
 static const cc1101_fsk_t wh65 = {0x5C, 0x51, WH65_SYNC, WH65_LEN};
 
 static uint32_t packets[RADIO_COUNT]; /* includes noise that looked like a sync word */
 static bool working[RADIO_COUNT];
 static SemaphoreHandle_t publish_lock;
+
+/* How long RF4 stops sweeping after each radio hears something, because
+ * retuning makes noise. A car's tires transmit within seconds of each other.
+ * Weather stations report every 16 s, so a long pause for those would leave
+ * RF4 no time to sweep. */
+static const int64_t quiet_us[RADIO_COUNT] = {
+    [RF1] = 30 * 1000 * 1000, [RF2] = 30 * 1000 * 1000, [RF3] = 2 * 1000 * 1000};
+static _Atomic int64_t quiet_until[RADIO_COUNT];
 
 static uint32_t boot_count;
 static bool networked;
@@ -107,6 +117,7 @@ static void publish(const char *topic, const char *json)
 static void on_event(int radio, const event_t *e, const int *dbm)
 {
     ESP_LOGI(TAG, "%s heard %s %s %s", radios[radio].id, e->protocol, e->id, e->fields);
+    quiet_until[radio] = esp_timer_get_time() + quiet_us[radio];
     if (!networked) {
         return;
     }
@@ -178,7 +189,8 @@ static bool start_radio(int i)
         err = ESP_ERR_INVALID_RESPONSE;
     }
     if (err == ESP_OK) {
-        err = i == RF2   ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &ford)
+        err = i == RF1   ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &bmw)
+              : i == RF2 ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &ford)
               : i == RF3 ? cc1101_start_fsk_rx(&radios[i], freq_hz[i], &wh65)
                          : cc1101_start_ook_rx(&radios[i], freq_hz[i]);
     }
@@ -198,8 +210,6 @@ static uint32_t rf4_edges(void)
 
 static void log_stats(void)
 {
-    static uint32_t last_edges;
-    capture_stats_t s = capture_stats(RF1);
     sweep_stats_t w = sweep_stats();
     int dbm[RADIO_COUNT] = {0};
     for (int i = RF1; i <= RF3; i++) {
@@ -207,19 +217,26 @@ static void log_stats(void)
             cc1101_read_rssi(&radios[i], &dbm[i]);
         }
     }
-    ESP_LOGI(TAG, "rf1 rssi=%d edges/s=%" PRIu32 " dropped=%" PRIu32 " checksum_errors=%d/%d", dbm[RF1],
-             (s.edges - last_edges) / 10, s.dropped, s.acurite_errors, s.lacrosse_errors);
-    ESP_LOGI(TAG, "rf2 rssi=%d packets=%" PRIu32 ", rf3 rssi=%d packets=%" PRIu32, dbm[RF2], packets[RF2],
-             dbm[RF3], packets[RF3]);
+    ESP_LOGI(TAG, "rf1 rssi=%d packets=%" PRIu32 ", rf2 rssi=%d packets=%" PRIu32 ", rf3 rssi=%d packets=%" PRIu32,
+             dbm[RF1], packets[RF1], dbm[RF2], packets[RF2], dbm[RF3], packets[RF3]);
     ESP_LOGI(TAG, "rf4 sweeps=%" PRIu32 " found=%" PRIu32 " rejected=%" PRIu32 " errors=%" PRIu32 " dropped=%" PRIu32, w.sweeps,
              w.found, w.rejected, w.errors, capture_stats(RF4).dropped);
-    last_edges = s.edges;
 }
 
-/* Retuning RF4 makes noise that drowns out weak signals on RF1. Sensors repeat
- * each message for 300 ms or more, so regular pauses let some copies through. */
+/* Retuning RF4 makes noise that drowns out weak signals. Sensors repeat each
+ * message, so regular pauses let some copies through. */
 #define SWEEP_US (100 * 1000)
 #define PAUSE_US (150 * 1000)
+
+static bool sweep_allowed(int64_t now)
+{
+    for (int i = 0; i < RADIO_COUNT; i++) {
+        if (now < quiet_until[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /* The only task that talks to the radios once they are running. */
 static void radio_task(void *arg)
@@ -227,13 +244,14 @@ static void radio_task(void *arg)
     (void)arg;
     int64_t now = esp_timer_get_time(), next_stats = now, cycle = now;
     while (true) {
-        for (int i = 0; i < 10 && now - cycle < SWEEP_US; i++) {
+        for (int i = 0; i < 10 && now - cycle < SWEEP_US && sweep_allowed(now); i++) {
             activity_t a;
             if (working[RF4] && sweep_step(&radios[RF4], rf4_edges, &a)) {
                 on_activity(&a);
             }
             now = esp_timer_get_time();
         }
+        check_packets(RF1, &bmw, bmw_tpms_decode);
         check_packets(RF2, &ford, ford_tpms_decode);
         check_packets(RF3, &wh65, wh65_decode);
         if (now >= next_stats) {
@@ -265,8 +283,8 @@ void app_main(void)
     gpio_num_t pins[RADIO_COUNT];
     for (int i = 0; i < RADIO_COUNT; i++) {
         working[i] = start_radio(i);
-        /* RF2 and RF3 deliver packets over SPI, not pulses on a pin. */
-        pins[i] = working[i] && (i == RF1 || i == RF4) ? radios[i].gdo0 : GPIO_NUM_NC;
+        /* The others deliver packets over SPI, not pulses on a pin. */
+        pins[i] = working[i] && i == RF4 ? radios[i].gdo0 : GPIO_NUM_NC;
     }
     ESP_ERROR_CHECK(capture_start(pins, RADIO_COUNT, on_reading));
     xTaskCreate(radio_task, "radio", 6144, NULL, 2, NULL);
